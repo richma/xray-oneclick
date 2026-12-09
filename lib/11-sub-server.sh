@@ -4,25 +4,29 @@ sub_server_token_path() {
   local token="${1:-}"
   if [ -z "$token" ]; then
     token="$(cat /proc/sys/kernel/random/uuid 2>/dev/null | tr -d '-' | cut -c1-16)"
-    [ -n "$token" ] || token="$(openssl rand -hex 8 2>/dev/null || echo xosub)"
+    [ -n "$token" ] || token="$(openssl rand -hex 8 2>/dev/null || echo xosub0000)"
   fi
+  is_valid_token_slug "$token" || die "订阅路径令牌无效: 仅允许 8-64 位字母、数字、下划线或短横线 (禁止 .. 与 /)"
   printf '%s' "$token"
 }
 
 cmd_sub_server() {
   check_root
   command -v docker >/dev/null 2>&1 || die "Docker 未安装"
+  is_valid_port "$SUB_SERVER_PORT" || die "订阅服务端口无效: $SUB_SERVER_PORT (需为 1-65535)"
   [ -s "$SUB_FILE" ] || die "未找到 $SUB_FILE, 请先安装节点 (install / add-node)"
 
   local token token_file www
   token_file="$INSTALL_DIR/sub-server.token"
   if [ -n "${SUB_SERVER_TOKEN:-}" ]; then
-    token="$(sub_server_token_path "$SUB_SERVER_TOKEN")"
+    token="$(sub_server_token_path "$SUB_SERVER_TOKEN")" || exit 1
   elif [ -s "$token_file" ]; then
     token="$(tr -d '[:space:]' < "$token_file")"
+    is_valid_token_slug "$token" || die "已有令牌文件 $token_file 内容非法, 请删除或使用 --sub-token 重新指定"
   else
-    token="$(sub_server_token_path)"
+    token="$(sub_server_token_path)" || exit 1
   fi
+  is_valid_token_slug "$token" || die "订阅路径令牌无效: 仅允许 8-64 位字母、数字、下划线或短横线 (禁止 .. 与 /)"
   printf '%s\n' "$token" > "$token_file"
   chmod 600 "$token_file" 2>/dev/null || true
 

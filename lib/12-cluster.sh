@@ -8,6 +8,8 @@ cluster_token_body() {
 cluster_node_body() {
   local name="$1" address="$2" port="$3" base_path="$4" token="$5"
   local scheme="${6:-http}" sync="${7:-all}" allow_priv="${8:-false}" tls_mode="${9:-skip}"
+  is_valid_port "$port" || { warn "节点端口无效: $port"; return 1; }
+  case "$allow_priv" in true|false) ;; *) warn "allowPrivateAddress 无效: $allow_priv"; return 1 ;; esac
   [ "${base_path#/}" = "$base_path" ] && [ -n "$base_path" ] && base_path="/$base_path"
   [ -z "$base_path" ] && base_path="/"
   printf '{"name":"%s","remark":"%s","scheme":"%s","address":"%s","port":%s,"basePath":"%s","apiToken":"%s","enable":true,"allowPrivateAddress":%s,"inboundSyncMode":"%s","tlsVerifyMode":"%s"}' \
@@ -30,15 +32,19 @@ cluster_client_body() {
   for id in "${_ids[@]}"; do
     id="$(echo "$id" | tr -d '[:space:]')"
     [ -n "$id" ] || continue
+    is_valid_uint "$id" || { warn "入站 ID 无效: $id"; return 1; }
     [ -n "$ids" ] && ids="$ids,"
     ids="$ids$id"
   done
+  [ -n "$ids" ] || { warn "入站 ID 列表为空"; return 1; }
   printf '{"client":{"email":"%s","enable":true,"flow":"%s","subId":"%s","id":"%s"},"inboundIds":[%s]}' \
     "$(json_escape "$email")" "$(json_escape "$flow")" "$(json_escape "$sub_id")" "$(json_escape "$uuid")" "$ids"
 }
 
 cluster_host_body() {
   local inbound_id="$1" host="$2" remark="${3:-}" port="${4:-443}" sni="${5:-}" fingerprint="${6:-chrome}"
+  is_valid_uint "$inbound_id" || { warn "入站 ID 无效: $inbound_id"; return 1; }
+  is_valid_port "$port" || { warn "Host 端口无效: $port"; return 1; }
   printf '{"inboundIds":[%s],"hosts":["%s"],"remark":"%s","port":%s,"security":"reality","sni":"%s","fingerprint":"%s"}' \
     "$inbound_id" "$(json_escape "$host")" "$(json_escape "$remark")" "$port" "$(json_escape "$sni")" "$(json_escape "$fingerprint")"
 }
@@ -66,16 +72,19 @@ xui_login() {
   esac
   local url="${origin}${path}login"
   info "登录本地 3X-UI: $url (用户 $user)"
-  local code
-  code="$(curl -sS -o /tmp/xui-login.json -w '%{http_code}' -c "$cookie" \
+  local code resp_file resp_body
+  resp_file="$(umask 077 && mktemp "${TMPDIR:-/tmp}/xui-login.XXXXXX.json")" || die "无法创建临时登录响应文件"
+  code="$(curl -sS -o "$resp_file" -w '%{http_code}' -c "$cookie" \
     -H 'Content-Type: application/json' \
     -d "{\"username\":\"$(json_escape "$user")\",\"password\":\"$(json_escape "$pass")\"}" \
     "$url" 2>/dev/null || echo 000)"
+  resp_body="$(cat "$resp_file" 2>/dev/null || true)"
+  rm -f "$resp_file"
   if [ "$code" != "200" ]; then
-    die "面板登录失败 (HTTP $code). 请用 --xui-user / --xui-pass, 或先改掉默认 admin 后传入新密码. 响应: $(head -c 200 /tmp/xui-login.json 2>/dev/null)"
+    die "面板登录失败 (HTTP $code). 请用 --xui-user / --xui-pass, 或先改掉默认 admin 后传入新密码. 响应: ${resp_body:0:200}"
   fi
-  if grep -q '"success":false' /tmp/xui-login.json 2>/dev/null; then
-    die "面板登录被拒绝: $(cat /tmp/xui-login.json)"
+  if json_response_failed "$resp_body"; then
+    die "面板登录被拒绝: $resp_body"
   fi
   chmod 600 "$cookie" 2>/dev/null || true
   ok "面板登录成功"
@@ -125,7 +134,7 @@ cmd_cluster_token() {
   local body resp token_val
   body="$(cluster_token_body "$name" "node-sync")"
   resp="$(xui_api POST "/setting/apiTokens/create" "$body")" || die "创建 API Token 请求失败"
-  if echo "$resp" | grep -q '"success":false'; then
+  if json_response_failed "$resp"; then
     name="${name}-$(date +%s)"
     body="$(cluster_token_body "$name" "node-sync")"
     resp="$(xui_api POST "/setting/apiTokens/create" "$body")" || die "创建 API Token 请求失败"
@@ -161,11 +170,11 @@ cmd_cluster_add_node() {
   fi
   [ -n "${XUI_TOKEN:-}" ] || xui_login
   local body resp
-  body="$(cluster_node_body "$NODE_NAME" "$NODE_ADDRESS" "$port" "$path" "$NODE_TOKEN" "$scheme" "$sync" "$allow" "$tls")"
+  body="$(cluster_node_body "$NODE_NAME" "$NODE_ADDRESS" "$port" "$path" "$NODE_TOKEN" "$scheme" "$sync" "$allow" "$tls")" || die "子节点参数无效"
   info "向主面板注册子节点 $NODE_NAME ($scheme://$NODE_ADDRESS:$port$path) ..."
   resp="$(xui_api POST "/nodes/add" "$body")" || die "nodes/add 请求失败"
   echo "$resp"
-  echo "$resp" | grep -q '"success":true' || die "添加子节点失败"
+  json_response_success "$resp" || die "添加子节点失败"
   ok "子节点已添加. 可执行: bash install.sh cluster-status"
 }
 
@@ -194,11 +203,11 @@ print(",".join(out))
 ' 2>/dev/null)" || true
   [ -n "$ids" ] || die "未找到任何入站, 请先在面板创建 Reality 入站. 响应: $(echo "$list" | head -c 300)"
   local body resp
-  body="$(cluster_client_body "$email" "$sub_id" "$uuid" "$ids")"
+  body="$(cluster_client_body "$email" "$sub_id" "$uuid" "$ids")" || die "共享客户端参数无效"
   info "在入站 [$ids] 上添加共享客户端 email=$email subId=$sub_id uuid=$uuid"
   resp="$(xui_api POST "/clients/add" "$body")" || die "clients/add 请求失败"
   echo "$resp"
-  echo "$resp" | grep -q '"success":true' || warn "添加客户端可能失败 (email 已存在时属正常)"
+  json_response_success "$resp" || warn "添加客户端可能失败 (email 已存在时属正常)"
   umask 077
   cat > "$INSTALL_DIR/cluster-share.txt" <<EOF
 email=$email
@@ -223,10 +232,10 @@ cmd_cluster_host() {
     host="${host%:*}"
   fi
   local body resp
-  body="$(cluster_host_body "$HOST_INBOUND" "${host}:${port}" "${HOST_REMARK:-$host}" "$port" "${HOST_SNI:-}" "${HOST_FINGERPRINT:-chrome}")"
+  body="$(cluster_host_body "$HOST_INBOUND" "${host}:${port}" "${HOST_REMARK:-$host}" "$port" "${HOST_SNI:-}" "${HOST_FINGERPRINT:-chrome}")" || die "Host 覆盖参数无效"
   resp="$(xui_api POST "/hosts/add" "$body")" || die "hosts/add 请求失败"
   echo "$resp"
-  echo "$resp" | grep -q '"success":true' || die "添加 Host 覆盖失败"
+  json_response_success "$resp" || die "添加 Host 覆盖失败"
   ok "已为入站 $HOST_INBOUND 覆盖订阅地址 $host:$port"
 }
 
