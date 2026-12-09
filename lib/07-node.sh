@@ -111,14 +111,28 @@ WRAPPER_EOF
     warn "未找到 $RULES_DIR/geosite.dat, 使用镜像内置 geosite 规则"
   fi
 
-  if [ -n "${NODE_CADDYFILE:-}" ] && [ -f "$NODE_CADDYFILE" ]; then
-    info "挂载自定义 Caddyfile: $NODE_CADDYFILE"
-    args+=(-v "$NODE_CADDYFILE:/etc/caddy/Caddyfile:ro")
+  # 若曾通过 panel-proxy 模式A挂载反代配置且未显式覆盖，自动保留
+  local node_caddyfile="${NODE_CADDYFILE:-}"
+  local node_extra_ports="${NODE_EXTRA_PORTS:-}"
+  if [ -z "$node_caddyfile" ] && [ -z "$node_extra_ports" ] && [ -f "$node_dir/panel-proxy.env" ]; then
+    local saved_caddy saved_port
+    saved_caddy="$(sed -n 's/^NODE_CADDYFILE=//p' "$node_dir/panel-proxy.env" | head -1)"
+    saved_port="$(sed -n 's/^NODE_EXTRA_PORTS=//p' "$node_dir/panel-proxy.env" | head -1)"
+    if [ -n "$saved_caddy" ] && [ -f "$saved_caddy" ]; then
+      node_caddyfile="$saved_caddy"
+      node_extra_ports="$saved_port"
+    fi
+  fi
+
+  if [ -n "$node_caddyfile" ] && [ -f "$node_caddyfile" ]; then
+    info "挂载自定义 Caddyfile: $node_caddyfile"
+    args+=(-v "$node_caddyfile:/etc/caddy/Caddyfile:ro")
   fi
   # NODE_EXTRA_PORTS 约定一律 host:container; 裸端口数字自动扩成 $pp:$pp
-  if [ -n "${NODE_EXTRA_PORTS:-}" ]; then
-    local pp mapped
-    for pp in $NODE_EXTRA_PORTS; do
+  if [ -n "$node_extra_ports" ]; then
+    local pp mapped _extra_ports=()
+    read -r -a _extra_ports <<< "$node_extra_ports"
+    for pp in "${_extra_ports[@]}"; do
       case "$pp" in
         *:*) mapped="$pp" ;;
         *)   mapped="$pp:$pp" ;;
@@ -177,6 +191,7 @@ wait_node_ready() {
     sleep 2
   done
   warn "等待 $name 生成配置超时, 可稍后执行: bash install.sh info"
+  return 1
 }
 
 # 节点数据目录含 Reality 私钥(reality_state.json), 收紧到 root-only
@@ -190,10 +205,22 @@ secure_node_secrets() {
 # 镜像在 HIDE_SENSITIVE_INFO=true 时会把 info 文件里的 uuid/密钥打码,
 # 真值落在同目录 reality_state.json, 这里作为回退来源
 node_state_field() {
-  local info_file="$1" key="$2" state
+  local info_file="$1" key="$2" state val=""
   state="$(dirname "$info_file")/reality_state.json"
   [ -s "$state" ] || return 0
-  sed -n "s/.*\"${key}\":\"\([^\"]*\)\".*/\1/p" "$state" | head -1
+  if command -v python3 >/dev/null 2>&1; then
+    val="$(python3 -c 'import json,sys
+try:
+    d=json.load(open(sys.argv[1], encoding="utf-8"))
+    v=d.get(sys.argv[2],"")
+    if isinstance(v, (str, int, float)): print(v)
+except Exception:
+    pass' "$state" "$key" 2>/dev/null || true)"
+  fi
+  if [ -z "$val" ]; then
+    val="$(sed -n "s/.*\"${key}\"[[:space:]]*:[[:space:]]*\"\([^\"]*\)\".*/\1/p" "$state" | tr -d '\r' | head -1)"
+  fi
+  printf '%s' "$val"
 }
 
 node_field() {
@@ -225,7 +252,7 @@ build_vless_link() {
   local node_dir="$1" ip="$2"
   local info_file="$node_dir/data/reality_config_info.txt"
   [ -f "$info_file" ] || return 1
-  local uuid dest sn pub net ext shortid xhttp_path sid_param
+  local uuid dest sn pub net ext shortid xhttp_path sid_param=""
   uuid="$(node_field "$info_file" uuid)"
   pub="$(node_field "$info_file" pub)"
   sn="$(node_field "$info_file" servernames)"
@@ -248,22 +275,26 @@ build_vless_link() {
 }
 
 update_subscription() {
-  local link ip
+  local link ip wrote
   : > "$SUB_FILE"
+  [ -f "$NODES_FILE" ] || return 0
   while IFS='|' read -r port container network data_dir domain; do
     [ -n "$port" ] || continue
     [ -n "$container" ] || continue
     local info_file="$data_dir/data/reality_config_info.txt"
     [ -f "$info_file" ] || continue
+    wrote=0
     if grep -q "vless://" "$info_file"; then
-      # HIDE_SENSITIVE_INFO 下若链接被打码(含 *), 丢弃并回退到自行拼装
+      # HIDE_SENSITIVE_INFO 下若链接被打码(含 *), 丢弃并在下方回退到自行拼装
       while IFS= read -r raw_link; do
+        [ -n "$raw_link" ] || continue
         case "$raw_link" in
           *'*'*) continue ;;
-          *) printf '%s\n' "$raw_link" >> "$SUB_FILE" ;;
+          *) printf '%s\n' "$raw_link" >> "$SUB_FILE"; wrote=1 ;;
         esac
       done <<< "$(grep -o 'vless://[^#]*' "$info_file" | sort -u)"
-    else
+    fi
+    if [ "$wrote" = 0 ]; then
       ip="$(curl -4 -sSL --connect-timeout 5 --retry 1 ip.sb 2>/dev/null || hostname -I 2>/dev/null | awk '{print $1}')"
       [ -z "$ip" ] && ip="YOUR_SERVER_IP"
       link="$(build_vless_link "$data_dir" "$ip")" && echo "$link" >> "$SUB_FILE"

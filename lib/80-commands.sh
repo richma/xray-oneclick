@@ -185,18 +185,20 @@ cmd_update_rules() {
 cmd_info() {
   local port container network data_dir domain
   local has=0
-  while IFS='|' read -r port container network data_dir domain; do
-    [ -n "$port" ] || continue
-    has=1
-    banner ""
-    banner "────────────── 前置节点 $port (容器: $container) ──────────────"
-    if docker ps --format '{{.Names}}' | grep -qx "$container"; then
-      ok "状态: 运行中"
-    else
-      warn "状态: 未运行 (docker logs $container 查看原因)"
-    fi
-    show_node_card "$data_dir"
-  done < "$NODES_FILE"
+  if [ -f "$NODES_FILE" ]; then
+    while IFS='|' read -r port container network data_dir domain; do
+      [ -n "$port" ] || continue
+      has=1
+      banner ""
+      banner "────────────── 前置节点 $port (容器: $container) ──────────────"
+      if docker ps --format '{{.Names}}' | grep -qx "$container"; then
+        ok "状态: 运行中"
+      else
+        warn "状态: 未运行 (docker logs $container 查看原因)"
+      fi
+      show_node_card "$data_dir"
+    done < "$NODES_FILE"
+  fi
   if [ "$has" = 1 ]; then
     banner ""
     banner "────────────── 订阅链接汇总 ($SUB_FILE) ──────────────"
@@ -236,14 +238,30 @@ cmd_uninstall() {
   fi
   ok "容器与系统配置已卸载"
 
-  if confirm "是否删除安装数据目录 $INSTALL_DIR (含节点密钥/订阅/3X-UI 数据)?"; then
+  local do_purge_data=0
+  if [ "${PURGE_DATA:-0}" = 1 ]; then
+    do_purge_data=1
+  elif [ "${ASSUME_YES:-0}" != 1 ]; then
+    confirm "是否删除安装数据目录 $INSTALL_DIR (含节点密钥/订阅/3X-UI 数据)?" && do_purge_data=1
+  else
+    info "非交互模式 (-y) 默认保留 $INSTALL_DIR (如需一并删除请显式传入 --purge-data)"
+  fi
+  if [ "$do_purge_data" = 1 ]; then
     rm -rf "$INSTALL_DIR"
     ok "已删除 $INSTALL_DIR"
   else
     ok "已保留 $INSTALL_DIR (节点密钥与数据)"
   fi
 
-  if confirm "是否同时卸载 Docker?"; then
+  local do_purge_docker=0
+  if [ "${PURGE_DOCKER:-0}" = 1 ]; then
+    do_purge_docker=1
+  elif [ "${ASSUME_YES:-0}" != 1 ]; then
+    confirm "是否同时卸载 Docker?" && do_purge_docker=1
+  else
+    info "非交互模式 (-y) 默认保留宿主机 Docker (如需卸载请显式传入 --purge-docker)"
+  fi
+  if [ "$do_purge_docker" = 1 ]; then
     case "${OS_ID:-}" in
       debian|ubuntu) apt-get purge -y docker-ce docker-ce-cli containerd.io docker-compose-plugin >/dev/null 2>&1 || true ;;
       centos|rocky|almalinux|fedora|rhel) yum remove -y docker-ce docker-ce-cli containerd.io >/dev/null 2>&1 || true ;;

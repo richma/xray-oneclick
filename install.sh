@@ -47,6 +47,8 @@ ENABLE_BBR=1
 INSTALL_DOCKER=1
 INSTALL_RULES=1
 FORCE_RULES=0
+PURGE_DATA=0
+PURGE_DOCKER=0
 
 REALITY_PORT=""
 NETWORK_MODE=""
@@ -83,9 +85,9 @@ _xo_here="$(cd "$(dirname "${BASH_SOURCE[0]}")" 2>/dev/null && pwd || true)"
 
 _xo_bootstrap_libs() {
   local tmp tarball ref
-  tmp="${TMPDIR:-/tmp}/xray-oneclick-src-$$"
-  rm -rf "$tmp"
-  mkdir -p "$tmp"
+  tmp="$(mktemp -d "${TMPDIR:-/tmp}/xray-oneclick-src.XXXXXX")" || { echo "[错误] 无法创建临时目录" >&2; exit 1; }
+  _xo_bootstrap_tmp="$tmp"
+  trap 'rm -rf "${_xo_bootstrap_tmp:-}"' EXIT
   tarball="$tmp/src.tar.gz"
   echo "[信息] 未找到 lib/, 正在下载完整仓库 ..." >&2
   local urls=()
@@ -111,7 +113,7 @@ _xo_bootstrap_libs() {
       break
     fi
   done
-  [ "$ok" = 1 ] || { echo "[错误] 无法下载仓库 (需要 lib/). 请 git clone 后执行." >&2; exit 1; }
+  [ "$ok" = 1 ] || { echo "[错误] 无法下载仓库 (需要 lib/). 请下载 Release 包并核验 SHA256SUMS 或 git clone 后执行." >&2; exit 1; }
   tar -tzf "$tarball" >/dev/null 2>&1 || { echo "[错误] 仓库压缩包损坏" >&2; exit 1; }
   tar -xzf "$tarball" -C "$tmp"
   local extracted
@@ -142,7 +144,14 @@ if [ -n "${XRAY_ONECLICK_SOURCE_ONLY:-}" ] && [ "${BASH_SOURCE[0]}" != "$0" ]; t
   return 0
 fi
 
-need_val() { [ $# -ge 2 ] && [ -n "${2:-}" ] || die "选项 $1 需要参数"; }
+need_val() {
+  [ $# -ge 2 ] && [ -n "${2:-}" ] || die "选项 $1 需要参数"
+  case "$2" in
+    -h|--help|-y|--yes|-x|--no-3xui|-b|--no-bbr|-c|--no-docker|-r|--no-rules|-m|--mirror|--allow-private|--tls-verify|--tls-skip|--purge-data|--purge-docker)
+      die "选项 $1 缺少参数值 (紧跟了选项 $2)"
+      ;;
+  esac
+}
 
 CMD="install"
 args=("$@")
@@ -201,6 +210,8 @@ while [ $# -gt 0 ]; do
     -c|--no-docker) INSTALL_DOCKER=0; shift ;;
     -r|--no-rules) INSTALL_RULES=0; shift ;;
     -m|--mirror) USE_MIRROR=1; shift ;;
+    --purge-data) PURGE_DATA=1; shift ;;
+    --purge-docker) PURGE_DOCKER=1; shift ;;
     -h|--help) usage; exit 0 ;;
     *) die "未知参数: $1 (见 --help)" ;;
   esac

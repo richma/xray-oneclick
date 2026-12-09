@@ -9,17 +9,23 @@ persist_iptables() {
 }
 
 open_firewall() {
-  local ports=("$@")
+  local raw_ports=("$@") ports=() p
+  [ "${#raw_ports[@]}" = 0 ] && return 0
+  for p in "${raw_ports[@]}"; do
+    if is_valid_port "$p"; then
+      ports+=("$p")
+    else
+      warn "忽略非法防火墙端口: $p"
+    fi
+  done
   [ "${#ports[@]}" = 0 ] && return 0
   if command -v ufw >/dev/null 2>&1 && ufw status 2>/dev/null | grep -q "Status: active"; then
-    local p
     for p in "${ports[@]}"; do
       ufw allow "${p}/tcp" >/dev/null 2>&1
       ufw allow "${p}/udp" >/dev/null 2>&1
     done
     ok "ufw 已放行端口: ${ports[*]}"
   elif command -v firewall-cmd >/dev/null 2>&1 && firewall-cmd --state >/dev/null 2>&1; then
-    local p
     for p in "${ports[@]}"; do
       firewall-cmd --permanent --add-port="${p}/tcp" >/dev/null 2>&1
       firewall-cmd --permanent --add-port="${p}/udp" >/dev/null 2>&1
@@ -28,10 +34,11 @@ open_firewall() {
     ok "firewalld 已放行端口: ${ports[*]}"
   elif command -v iptables >/dev/null 2>&1 && iptables -L -n >/dev/null 2>&1 \
        && iptables -L INPUT -n 2>/dev/null | grep -q "policy DROP\|DROP"; then
-    local p
     for p in "${ports[@]}"; do
-      iptables -I INPUT -p tcp --dport "$p" -j ACCEPT >/dev/null 2>&1
-      iptables -I INPUT -p udp --dport "$p" -j ACCEPT >/dev/null 2>&1
+      iptables -C INPUT -p tcp --dport "$p" -j ACCEPT 2>/dev/null \
+        || iptables -I INPUT -p tcp --dport "$p" -j ACCEPT >/dev/null 2>&1
+      iptables -C INPUT -p udp --dport "$p" -j ACCEPT 2>/dev/null \
+        || iptables -I INPUT -p udp --dport "$p" -j ACCEPT >/dev/null 2>&1
     done
     persist_iptables
     ok "iptables 已放行端口: ${ports[*]} (已尝试持久化)"
