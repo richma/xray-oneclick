@@ -56,6 +56,8 @@ Xray Reality + 3X-UI 一键安装脚本 v${VERSION}
   -r, --no-rules       跳过 v2ray-rules-dat 下载
   -m, --mirror         国内加速: Docker 安装(get.docker.com)与 daemon.json 镜像;
                        GitHub/ghcr 代理在拉取失败时始终作为回退, 不依赖本开关
+  --purge-data         uninstall 非交互模式下显式删除 $INSTALL_DIR 数据目录
+  --purge-docker       uninstall 非交互模式下显式卸载宿主机 Docker 引擎
   -h, --help           显示帮助
 EOF
 }
@@ -66,7 +68,7 @@ menu_pause() { read -r -p "按回车返回菜单 ..." _ || exit 0; }
 menu() {
   if [ ! -t 0 ]; then
     warn "未检测到交互终端, 直接按默认参数执行安装 (等价 -y); 需要在菜单里操作请加 tty 或直接指定子命令"
-    INSTALL_DOCKER=1; INSTALL_3XUI=1; ENABLE_BBR=1; INSTALL_RULES=1
+    ASSUME_YES=1; INSTALL_DOCKER=1; INSTALL_3XUI=1; ENABLE_BBR=1; INSTALL_RULES=1
     cmd_install
     return 0
   fi
@@ -112,7 +114,7 @@ menu() {
       6) cmd_add_node; menu_pause ;;
       7) cmd_update_rules; menu_pause ;;
       8) cmd_info; menu_pause ;;
-      9) ask "请输入要开放的端口" ""; cmd_xui_port $ANSWER; menu_pause ;;
+      9) ask "请输入要开放的端口" ""; local _ports=(); read -r -a _ports <<< "$ANSWER"; cmd_xui_port "${_ports[@]}"; menu_pause ;;
       10) ask "请输入面板域名" ""; DOMAIN_ARG="$ANSWER"
           cmd_panel_proxy; menu_pause ;;
       11) cmd_sub_server; menu_pause ;;

@@ -25,7 +25,7 @@ ask_yn() {
 confirm() {
   if [ "${ASSUME_YES:-0}" = 1 ]; then return 0; fi
   printf "${C_YELLOW}%s (y/n): ${C_RESET}" "$1"; read -r a
-  case "$a" in y|Y|yes) return 0 ;; *) return 1 ;; esac
+  case "$a" in y|Y|yes|YES) return 0 ;; *) return 1 ;; esac
 }
 
 try_download() {
@@ -69,6 +69,43 @@ github_release_urls() {
 
 is_valid_uuid() {
   [[ "${1:-}" =~ ^[0-9a-fA-F]{8}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{12}$ ]]
+}
+
+is_valid_uint() {
+  [[ "${1:-}" =~ ^[0-9]+$ ]]
+}
+
+is_valid_port() {
+  local p="${1:-}"
+  [[ "$p" =~ ^[0-9]+$ ]] && [ "$p" -ge 1 ] && [ "$p" -le 65535 ]
+}
+
+is_valid_domain() {
+  local d="${1:-}"
+  [ -n "$d" ] && [ "${#d}" -le 253 ] \
+    && [[ "$d" =~ ^[A-Za-z0-9]([A-Za-z0-9-]*[A-Za-z0-9])?(\.[A-Za-z0-9]([A-Za-z0-9-]*[A-Za-z0-9])?)*$ ]]
+}
+
+is_valid_token_slug() {
+  [[ "${1:-}" =~ ^[A-Za-z0-9_-]{8,64}$ ]]
+}
+
+json_response_success() {
+  local raw="${1:-}"
+  if command -v python3 >/dev/null 2>&1; then
+    printf '%s' "$raw" | python3 -c 'import json,sys; d=json.load(sys.stdin); sys.exit(0 if isinstance(d, dict) and d.get("success") is True else 1)' 2>/dev/null
+    return $?
+  fi
+  printf '%s' "$raw" | grep -qE '"success"[[:space:]]*:[[:space:]]*true'
+}
+
+json_response_failed() {
+  local raw="${1:-}"
+  if command -v python3 >/dev/null 2>&1; then
+    printf '%s' "$raw" | python3 -c 'import json,sys; d=json.load(sys.stdin); sys.exit(0 if isinstance(d, dict) and d.get("success") is False else 1)' 2>/dev/null
+    return $?
+  fi
+  printf '%s' "$raw" | grep -qE '"success"[[:space:]]*:[[:space:]]*false'
 }
 
 json_escape() {

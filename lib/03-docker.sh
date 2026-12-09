@@ -14,19 +14,21 @@ install_docker() {
       ;;
     *)
       info "下载官方安装脚本 get.docker.com ..."
-      local script_args=""
+      local script_args="" dl_script=""
+      dl_script="$(mktemp "${TMPDIR:-/tmp}/get-docker.XXXXXX.sh")" || die "无法创建临时安装脚本"
       if [ "${USE_MIRROR:-0}" = 1 ]; then
         info "使用阿里云镜像安装 Docker"
         script_args="--mirror Aliyun"
       fi
-      if ! curl -fsSL --connect-timeout 15 https://get.docker.com -o /tmp/get-docker.sh; then
-        try_download /tmp/get-docker.sh \
+      if ! curl -fsSL --connect-timeout 15 https://get.docker.com -o "$dl_script"; then
+        try_download "$dl_script" \
           "https://mirrors.aliyun.com/docker-ce/scripts/install.sh" \
-          "https://get.daocloud.io/docker" || die "Docker 安装脚本下载失败"
+          "https://get.daocloud.io/docker" || { rm -f "$dl_script"; die "Docker 安装脚本下载失败"; }
         script_args=""
       fi
       # shellcheck disable=SC2086
-      sh /tmp/get-docker.sh $script_args || die "Docker 安装失败"
+      sh "$dl_script" $script_args || { rm -f "$dl_script"; die "Docker 安装失败"; }
+      rm -f "$dl_script"
       ;;
   esac
   systemctl enable --now docker >/dev/null 2>&1 || true

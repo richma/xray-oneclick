@@ -58,6 +58,14 @@ install_3xui() {
   if [ -z "$basepath" ]; then
     basepath="/xui-$(cat /proc/sys/kernel/random/uuid 2>/dev/null | tr -d '-' | cut -c1-8)"
   fi
+  is_valid_port "$XUI_PORT" || die "3X-UI 端口无效: $XUI_PORT (需为 1-65535)"
+  [[ "$basepath" =~ ^/[A-Za-z0-9/_-]*$ ]] || die "XUI_BASE_PATH 含非法字符: $basepath"
+
+  local q_image q_base q_rules q_xuidir
+  printf -v q_image '%q' "$XUI_IMAGE"
+  printf -v q_base '%q' "$basepath"
+  printf -v q_rules '%q' "$RULES_DIR"
+  printf -v q_xuidir '%q' "$xuidir"
 
   # 规则挂载在 run.sh 运行时按文件是否存在决定, 避免 install 时缺失导致
   # update-rules 后仍无挂载; 也避免源文件被删后 Docker 把挂载源建成目录
@@ -66,14 +74,16 @@ install_3xui() {
 # 3X-UI 容器运行脚本 (由 install.sh 生成)
 # 面板内新增入站后, 用以下命令开放端口: bash $INSTALL_DIR/install.sh xui-port <端口>
 set -e
-IMAGE='$XUI_IMAGE'
-BASE_PATH='$basepath'
+IMAGE=$q_image
+BASE_PATH=$q_base
+RULES_DIR=$q_rules
+XUIDIR=$q_xuidir
 PORTS=(
   -p $XUI_PORT:2053
 )
 RULES_ARGS=()
-[ -f '$RULES_DIR/geoip.dat' ] && RULES_ARGS+=(-v '$RULES_DIR/geoip.dat:/app/bin/geoip.dat:ro')
-[ -f '$RULES_DIR/geosite.dat' ] && RULES_ARGS+=(-v '$RULES_DIR/geosite.dat:/app/bin/geosite.dat:ro')
+[ -f "\$RULES_DIR/geoip.dat" ] && RULES_ARGS+=(-v "\$RULES_DIR/geoip.dat:/app/bin/geoip.dat:ro")
+[ -f "\$RULES_DIR/geosite.dat" ] && RULES_ARGS+=(-v "\$RULES_DIR/geosite.dat:/app/bin/geosite.dat:ro")
 docker rm -f 3x-ui 2>/dev/null || true
 docker run -d --name 3x-ui --restart=unless-stopped \\
   --cap-add NET_ADMIN --cap-add NET_RAW \\
@@ -81,9 +91,9 @@ docker run -d --name 3x-ui --restart=unless-stopped \\
   -e XUI_INIT_WEB_BASE_PATH="\$BASE_PATH" \\
   -e XRAY_VMESS_AEAD_FORCED=false \\
   -e XUI_ENABLE_FAIL2BAN=true \\
-  -v '$xuidir/db:/etc/x-ui' \\
-  -v '$xuidir/cert:/root/cert' \\
-  -v '$xuidir/acme:/root/.acme.sh' \\
+  -v "\$XUIDIR/db:/etc/x-ui" \\
+  -v "\$XUIDIR/cert:/root/cert" \\
+  -v "\$XUIDIR/acme:/root/.acme.sh" \\
   "\${RULES_ARGS[@]}" \\
   --tty \\
   "\$IMAGE"
@@ -141,7 +151,7 @@ cmd_xui_port() {
   [ -f "$xuidir/run.sh" ] || die "3X-UI 未安装 ($xuidir/run.sh 不存在)"
   local port added=0
   for port in "$@"; do
-    [[ "$port" =~ ^[0-9]+$ ]] || die "端口无效: $port"
+    is_valid_port "$port" || die "端口无效: $port (需为 1-65535)"
     if grep -qE "^-p ${port}:2053$|^[[:space:]]*-p ${port}:" "$xuidir/run.sh"; then
       warn "端口 $port 已发布, 跳过"
       continue
