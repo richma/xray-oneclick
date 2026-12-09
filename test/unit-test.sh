@@ -329,6 +329,99 @@ update_subscription >/dev/null 2>&1
 perm=$(stat -c '%a' "$SUB_FILE" 2>/dev/null || stat -f '%OLp' "$SUB_FILE")
 [ "$perm" = "600" ]; chk $? "subscription.txt 权限为 600 (got $perm)"
 
+echo "===== 19. pstack 审查回归断言 (安全/回滚/幂等/边界校验) ====="
+# 19.1 sub_server_token_path 拒绝路径穿越与过短令牌
+if (sub_server_token_path "../../escaped" >/dev/null 2>&1); then
+  chk 1 "sub_server_token_path 应拒绝路径穿越"
+else
+  chk 0 "sub_server_token_path 拒绝路径穿越"
+fi
+
+# 19.2 update_subscription 在打码 vless:// 下回退 build_vless_link
+mkdir -p "$INSTALL_DIR/nodes/node_444/data"
+printf '444|xray_reality_444|tcp|%s/nodes/node_444|\n' "$INSTALL_DIR" > "$NODES_FILE"
+cat > "$INSTALL_DIR/nodes/node_444/data/reality_config_info.txt" <<'EOF'
+UUID: ********
+DEST: www.apple.com:443
+PORT: 444
+SERVERNAMES: www.apple.com
+PUBLICKEY/PASSWORD: ********
+NETWORK: tcp
+vless://********@1.2.3.4:444?encryption=none&pbk=********
+EOF
+cat > "$INSTALL_DIR/nodes/node_444/data/reality_state.json" <<'EOF'
+{
+  "uuid": "11111111-2222-3333-4444-555555555555",
+  "public_key": "REALPUBKEY123"
+}
+EOF
+curl() { echo "1.2.3.4"; }
+update_subscription >/dev/null 2>&1
+unset -f curl 2>/dev/null || true
+grep -q "vless://11111111-2222-3333-4444-555555555555@1.2.3.4:444" "$SUB_FILE"; chk $? "打码链接回退 build_vless_link 且支持带空格 JSON"
+
+# 19.3 wait_node_ready 超时返回非零
+(
+  sleep() { :; }
+  seq() { printf '1\n2\n'; }
+  docker() { echo "xray_reality"; }
+  wait_node_ready "xray_reality" "$INSTALL_DIR/missing_info.txt" >/dev/null 2>&1
+)
+[ "$?" != "0" ]; chk $? "wait_node_ready 超时返回非零"
+
+# 19.4 cluster_*_body 拒绝非数字端口/入站 ID 注入, json_response_failed 识别带空格 JSON
+if (cluster_node_body "sg" "1.2.3.4" '2053,"x":1' "/xui" "tok" >/dev/null 2>&1); then
+  chk 1 "cluster_node_body 应拒绝非法端口"
+else
+  chk 0 "cluster_node_body 拒绝非法端口注入"
+fi
+if (cluster_client_body "m" "m" "11111111-2222-3333-4444-555555555555" '1],"x":[2' >/dev/null 2>&1); then
+  chk 1 "cluster_client_body 应拒绝非法入站 ID"
+else
+  chk 0 "cluster_client_body 拒绝非法入站 ID 注入"
+fi
+json_response_failed '{"success": false, "msg": "bad"}'; chk $? "json_response_failed 识别带空格 JSON"
+
+# 19.5 download_rules 校验失败丢弃临时文件且返回非零
+(
+  RULES_DIR="$INSTALL_DIR/rules_bad"
+  try_download() {
+    local out="$1"
+    case "$out" in
+      *.sha256sum*) echo "0000000000000000000000000000000000000000000000000000000000000000  geoip.dat" > "$out" ;;
+      *) echo "BAD" > "$out" ;;
+    esac
+    return 0
+  }
+  if download_rules >/dev/null 2>&1; then exit 1; fi
+  [ ! -f "$RULES_DIR/geoip.dat" ] && [ ! -f "$RULES_DIR/geoip.dat.tmp" ]
+)
+chk $? "download_rules 校验失败丢弃损坏文件并返回非零"
+
+# 19.6 gen_panel_caddyfile 拒绝含花括号/换行的非法域名
+if (gen_panel_caddyfile "$INSTALL_DIR/bad.caddy" $'a.com {\nrespond 200\n}' "9443" "2053" "172.17.0.1" "" >/dev/null 2>&1); then
+  chk 1 "gen_panel_caddyfile 应拒绝非法域名"
+else
+  chk 0 "gen_panel_caddyfile 拒绝非法域名注入"
+fi
+
+# 19.7 cmd_xui_port 拒绝 0 与 99999; need_val 拒绝 -p -y
+if (cmd_xui_port 99999 >/dev/null 2>&1); then chk 1 "cmd_xui_port 应拒绝 99999"; else chk 0 "cmd_xui_port 拒绝超范围端口"; fi
+if cli -p -y -h >/dev/null 2>&1; then chk 1 "need_val 应拒绝 -p 后紧跟 -y"; else chk 0 "need_val 拒绝误吞后续选项"; fi
+
+# 19.8 cmd_uninstall -y 默认保留数据与 Docker; confirm 接受 YES
+(
+  ASSUME_YES=1; PURGE_DATA=0; PURGE_DOCKER=0; OS_ID=debian
+  INSTALL_DIR="$INSTALL_DIR/u_safe"; NODES_FILE="$INSTALL_DIR/nodes.ini"
+  RULES_CRON="$INSTALL_DIR/cron"; SYSCTL_FILE="$INSTALL_DIR/sysctl"
+  mkdir -p "$INSTALL_DIR"; : > "$NODES_FILE"
+  check_root() { return 0; }; docker() { return 0; }
+  apt-get() { exit 99; }
+  cmd_uninstall >/dev/null 2>&1 && [ -d "$INSTALL_DIR" ]
+)
+chk $? "uninstall -y 默认保留数据目录与宿主机 Docker"
+(ASSUME_YES=0; confirm "ok?" <<< "YES" >/dev/null); chk $? "confirm 接受大写 YES"
+
 
 echo ""
 echo "===== 单元测试结果: PASS=$PASS FAIL=$FAIL ====="

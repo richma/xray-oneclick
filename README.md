@@ -265,11 +265,14 @@ sudo bash install.sh panel-proxy -d panel.example.com --panel-pass 你的密码
 
 ```bash
 sudo bash install.sh uninstall
+# 非交互卸载（默认保留 /opt/xray-oneclick 与 Docker；如需一并删除请显式追加开关）
+sudo bash install.sh uninstall -y
+sudo bash install.sh uninstall -y --purge-data --purge-docker
 ```
 
 - 停止并删除前置节点容器、3X-UI、`caddy-panel`、`sub-server`
 - 删除定时更新任务与内核优化配置
-- 可选择保留/删除数据目录与 Docker
+- 交互模式下逐项确认是否删除数据目录与 Docker；`-y` 模式下默认保留两者，仅在显式指定 `--purge-data` / `--purge-docker` 时删除
 
 安全说明见 [SECURITY.md](SECURITY.md)。部署手册见 [docs/部署与使用手册.md](docs/部署与使用手册.md)。
 
