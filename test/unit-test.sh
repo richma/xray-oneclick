@@ -329,6 +329,139 @@ update_subscription >/dev/null 2>&1
 perm=$(stat -c '%a' "$SUB_FILE" 2>/dev/null || stat -f '%OLp' "$SUB_FILE")
 [ "$perm" = "600" ]; chk $? "subscription.txt 权限为 600 (got $perm)"
 
+echo "===== 19. HIDE_SENSITIVE_INFO 打码回退与 show_node_card ====="
+_mnode="$INSTALL_DIR/nodes/node_8443"
+mkdir -p "$_mnode/data"
+cat > "$_mnode/data/reality_state.json" <<'EOF'
+{"uuid":"aaaaaaaa-bbbb-cccc-dddd-eeeeeeeeeeee","public_key":"real-pub-key","private_key":"super-secret-priv"}
+EOF
+cat > "$_mnode/data/reality_config_info.txt" <<'EOF'
+UUID: ********-****-****-****-************
+DEST: www.apple.com:443
+PORT: 8443
+SERVERNAMES: images.apple.com www.apple.com (任选其一)
+PRIVATEKEY: super-secret-priv
+PUBLICKEY/PASSWORD: ****masked****
+NETWORK: tcp
+vless://********@2.3.4.5:8443?pbk=****masked****
+EOF
+[ "$(node_state_field "$_mnode/data/reality_config_info.txt" uuid)" = "aaaaaaaa-bbbb-cccc-dddd-eeeeeeeeeeee" ]; chk $? "node_state_field 读取真值 uuid"
+[ "$(node_field "$_mnode/data/reality_config_info.txt" uuid)" = "aaaaaaaa-bbbb-cccc-dddd-eeeeeeeeeeee" ]; chk $? "node_field 打码 UUID 回退到 reality_state.json"
+[ "$(node_field "$_mnode/data/reality_config_info.txt" pub)" = "real-pub-key" ]; chk $? "node_field 打码公钥回退到 reality_state.json"
+_card="$(show_node_card "$_mnode")"
+echo "$_card" | grep -q "DEST: www.apple.com:443"; chk $? "show_node_card 正确读取 node_dir/data/reality_config_info.txt"
+echo "$_card" | grep -q 'PRIVATEKEY: \*\*\*\*\*\*\*\*'; chk $? "show_node_card 输出打码后的 PRIVATEKEY"
+if echo "$_card" | grep -q "super-secret-priv"; then
+  chk 1 "show_node_card 不应暴露真实私钥"
+else
+  chk 0 "show_node_card 不暴露真实私钥"
+fi
+
+echo "===== 20. update_subscription 丢弃打码链接回退拼装与 local 作用域 ====="
+printf '8443|xray_reality_8443|tcp|%s|\n' "$_mnode" > "$NODES_FILE"
+unset raw_link
+curl() { echo "2.3.4.5"; }
+update_subscription >/dev/null 2>&1
+unset -f curl 2>/dev/null || true
+if grep -q '\*' "$SUB_FILE"; then
+  chk 1 "update_subscription 应丢弃含 * 打码链接"
+else
+  chk 0 "update_subscription 丢弃含 * 打码链接"
+fi
+grep -q "vless://aaaaaaaa-bbbb-cccc-dddd-eeeeeeeeeeee@2.3.4.5:8443.*pbk=real-pub-key" "$SUB_FILE"; chk $? "打码链接丢弃后回退 build_vless_link 拼装真值链接"
+[ -z "${raw_link+x}" ]; chk $? "update_subscription 未泄漏全局变量 raw_link"
+
+echo "===== 21. secure_node_secrets 与容器重建回滚 ====="
+chmod 755 "$_mnode/data"
+chmod 644 "$_mnode/data/reality_state.json" "$_mnode/data/reality_config_info.txt"
+secure_node_secrets "$_mnode"
+_p_dir=$(stat -c '%a' "$_mnode/data" 2>/dev/null || stat -f '%OLp' "$_mnode/data")
+_p_st=$(stat -c '%a' "$_mnode/data/reality_state.json" 2>/dev/null || stat -f '%OLp' "$_mnode/data/reality_state.json")
+_p_in=$(stat -c '%a' "$_mnode/data/reality_config_info.txt" 2>/dev/null || stat -f '%OLp' "$_mnode/data/reality_config_info.txt")
+[ "$_p_dir" = "700" ] && [ "$_p_st" = "600" ] && [ "$_p_in" = "600" ]; chk $? "secure_node_secrets 收紧目录 700 / 密钥 600 (got $_p_dir/$_p_st/$_p_in)"
+
+_rb_node="$INSTALL_DIR/nodes/node_9443"
+mkdir -p "$_rb_node/data"
+echo '{"uuid":"old-uuid"}' > "$_rb_node/data/reality_state.json"
+echo 'UUID: old-uuid' > "$_rb_node/data/reality_config_info.txt"
+_rb_log="$INSTALL_DIR/rb-docker.log"
+_rb_perm_file="$INSTALL_DIR/rb-bak-perm.txt"
+: > "$_rb_log"; : > "$_rb_perm_file"
+(
+  ensure_base_files() { :; }
+  ensure_image() { :; }
+  download_rules() { :; }
+  docker() {
+    echo "$*" >> "$_rb_log"
+    case "$1" in
+      ps) echo "xray_reality_9443" ;;
+      run)
+        stat -c '%a' "$_rb_node/.rollback" > "$_rb_perm_file" 2>/dev/null || stat -f '%OLp' "$_rb_node/.rollback" > "$_rb_perm_file"
+        echo '{"uuid":"new-broken"}' > "$_rb_node/data/reality_state.json"
+        echo 'UUID: new-broken' > "$_rb_node/data/reality_config_info.txt"
+        return 1
+        ;;
+      *) return 0 ;;
+    esac
+  }
+  run_reality_container "9443" "tcp" "www.apple.com:443" "www.apple.com"
+) >/tmp/xo-rb.out 2>&1
+_rb_rc=$?
+[ "$_rb_rc" != "0" ]; chk $? "新容器启动失败时 run_reality_container 触发回滚并非零退出"
+grep -q "已回滚旧容器 xray_reality_9443" /tmp/xo-rb.out; chk $? "回滚输出确认旧容器已恢复"
+[ "$(cat "$_rb_perm_file")" = "700" ]; chk $? "回滚暂存目录 .rollback 权限为 700 (got $(cat "$_rb_perm_file"))"
+grep -qx '{"uuid":"old-uuid"}' "$_rb_node/data/reality_state.json"; chk $? "回滚还原旧 reality_state.json"
+grep -qx 'UUID: old-uuid' "$_rb_node/data/reality_config_info.txt"; chk $? "回滚还原旧 reality_config_info.txt"
+[ ! -d "$_rb_node/.rollback" ]; chk $? "回滚完成后清理 .rollback 目录"
+grep -q "rename xray_reality_9443.old xray_reality_9443" "$_rb_log" && grep -q "start xray_reality_9443" "$_rb_log"; chk $? "回滚重命名并启动旧容器"
+
+(
+  docker() { return 0; }
+  mkdir -p "$_rb_node/.rollback"
+  restore_node_container 0 "xray_reality_9443" "$_rb_node" "启动失败"
+) >/tmp/xo-rb0.out 2>&1
+[ "$?" != "0" ] && grep -q "没有可回滚的旧容器" /tmp/xo-rb0.out && [ ! -d "$_rb_node/.rollback" ]; chk $? "无旧容器分支报错并清理 .rollback"
+
+echo "===== 22. panel-proxy Caddyfile email 指令 ====="
+_cf_em=/tmp/xo-test/Caddyfile.email
+_cf_no=/tmp/xo-test/Caddyfile.noemail
+gen_panel_caddyfile "$_cf_em" "panel.example.com" "9443" "2053" "172.17.0.1" "" "ops@example.com"
+grep -q 'email ops@example.com' "$_cf_em"; chk $? "传入 email 时生成全局 email 指令"
+if grep -q 'CADDY_EMAIL_LINE' "$_cf_em"; then chk 1 "Caddyfile 不应含 CADDY_EMAIL_LINE 占位符"; else chk 0 "Caddyfile 不含 CADDY_EMAIL_LINE 占位符"; fi
+gen_panel_caddyfile "$_cf_no" "panel.example.com" "9443" "2053" "172.17.0.1" "" ""
+if grep -qE '^[[:space:]]*email[[:space:]]' "$_cf_no"; then chk 1 "未传 email 时不应生成空 email 行"; else chk 0 "未传 email 时不生成 email 行"; fi
+if grep -q 'CADDY_EMAIL_LINE' "$_cf_no"; then chk 1 "无 email Caddyfile 不应含 CADDY_EMAIL_LINE"; else chk 0 "无 email Caddyfile 不含 CADDY_EMAIL_LINE"; fi
+
+echo "===== 23. 集群 TLS 默认校验与 --tls-skip ====="
+[ "${NODE_TLS_SKIP:-}" = "0" ]; chk $? "默认 NODE_TLS_SKIP=0 (开启 TLS 校验)"
+cli --help | grep -q -- '--tls-skip'; chk $? "usage 包含 --tls-skip 选项"
+cli --tls-skip --help >/dev/null 2>&1; chk $? "CLI 接受 --tls-skip 参数"
+
+_cl_body=/tmp/xo-test/cluster-body.json
+(
+  check_root() { :; }
+  docker() { echo "3x-ui"; }
+  xui_api() { echo "$3" > "$_cl_body"; echo '{"success":true}'; }
+  XUI_TOKEN="tok" NODE_NAME="sg" NODE_ADDRESS="sg.example.com" NODE_TOKEN="ntok" NODE_SCHEME="https" NODE_TLS_SKIP=0
+  cmd_cluster_add_node
+) >/tmp/xo-cl-verify.out 2>&1
+grep -q '"tlsVerifyMode":"verify"' "$_cl_body"; chk $? "https 默认发送 tlsVerifyMode=verify"
+if grep -q "可能在链路上被抓取" /tmp/xo-cl-verify.out; then chk 1 "https+verify 不应触发降级告警"; else chk 0 "https+verify 不触发降级告警"; fi
+
+(
+  check_root() { :; }
+  docker() { echo "3x-ui"; }
+  xui_api() { echo "$3" > "$_cl_body"; echo '{"success":true}'; }
+  XUI_TOKEN="tok" NODE_NAME="sg" NODE_ADDRESS="sg.example.com" NODE_TOKEN="ntok" NODE_SCHEME="https" NODE_TLS_SKIP=1
+  cmd_cluster_add_node
+) >/tmp/xo-cl-skip.out 2>&1
+grep -q '"tlsVerifyMode":"skip"' "$_cl_body" && grep -q "可能在链路上被抓取" /tmp/xo-cl-skip.out; chk $? "--tls-skip 发送 skip 并打印降级告警"
+
+echo "===== 24. menu 非 tty 与 menu_pause EOF 保护 ====="
+_menu_out="$( (cmd_install() { echo "AUTO_INSTALL_CALLED"; }; menu) < /dev/null 2>&1 )"
+echo "$_menu_out" | grep -q "AUTO_INSTALL_CALLED"; chk $? "非 tty 下 menu 直接走默认安装不死循环"
+(menu_pause) < /dev/null >/dev/null 2>&1; chk $? "menu_pause 遇到 stdin EOF 正常退出 0"
+
 
 echo ""
 echo "===== 单元测试结果: PASS=$PASS FAIL=$FAIL ====="
