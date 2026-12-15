@@ -33,14 +33,21 @@ check_port_free() {
   fi
 }
 
+# 节点真值/密钥文件清单 (备份、还原、收紧权限共用)
+node_secret_files() {
+  printf '%s\n' reality_state.json reality_config_info.txt
+}
+
 # 回滚: 删除失败的新容器, 还原被覆盖的真值文件, 再把暂存的旧容器换回来
 restore_node_container() {
-  local had_old="$1" name="$2" old="$3" bak="$4" data_dir="$5" reason="$6" f
+  local had_old="$1" name="$2" node_dir="$3" reason="$4"
+  local old="${name}.old" data_dir="$node_dir/data" bak="$node_dir/.rollback" f
   docker rm -f "$name" >/dev/null 2>&1 || true
   if [ "$had_old" != 1 ]; then
+    rm -rf "$bak"
     die "$reason, 且没有可回滚的旧容器; 请查看: docker logs $name"
   fi
-  for f in reality_state.json reality_config_info.txt; do
+  for f in $(node_secret_files); do
     [ -f "$bak/$f" ] && cp -a "$bak/$f" "$data_dir/$f" 2>/dev/null || true
   done
   docker rename "$old" "$name" 2>/dev/null \
@@ -134,13 +141,18 @@ WRAPPER_EOF
   local old="${name}.old" had_old=0
   local data_dir="$node_dir/data" bak_dir="$node_dir/.rollback"
   docker rm -f "$old" >/dev/null 2>&1 || true
-  rm -rf "$bak_dir"; mkdir -p "$bak_dir"
+  rm -rf "$bak_dir"
+  (umask 077 && mkdir -p "$bak_dir")
+  chmod 700 "$bak_dir" 2>/dev/null || true
   if docker ps -a --format '{{.Names}}' | grep -qx "$name"; then
     had_old=1
     # 新容器会就地覆盖这两个真值文件, 回滚时必须还原, 否则旧容器的密钥与链接不一致
     local f
-    for f in reality_state.json reality_config_info.txt; do
-      [ -f "$data_dir/$f" ] && cp -a "$data_dir/$f" "$bak_dir/$f"
+    for f in $(node_secret_files); do
+      if [ -f "$data_dir/$f" ]; then
+        cp -a "$data_dir/$f" "$bak_dir/$f"
+        chmod 600 "$bak_dir/$f" 2>/dev/null || true
+      fi
     done
     docker stop "$name" >/dev/null 2>&1 || true
     docker rename "$name" "$old" || die "无法暂存旧容器 $name, 已中止 (旧容器未改动)"
@@ -148,12 +160,11 @@ WRAPPER_EOF
 
   info "启动 Reality 节点容器: $name (端口 $port / $network) ..."
   if ! docker run "${args[@]}"; then
-    restore_node_container "$had_old" "$name" "$old" "$bak_dir" "$data_dir" "容器启动失败"
+    restore_node_container "$had_old" "$name" "$node_dir" "容器启动失败"
   fi
 
   if ! wait_node_ready "$name" "$node_dir/data/reality_config_info.txt"; then
-    docker rm -f "$name" >/dev/null 2>&1 || true
-    restore_node_container "$had_old" "$name" "$old" "$bak_dir" "$data_dir" "新容器未就绪"
+    restore_node_container "$had_old" "$name" "$node_dir" "新容器未就绪"
   fi
   [ "$had_old" = 1 ] && docker rm -f "$old" >/dev/null 2>&1 || true
   rm -rf "$bak_dir"
@@ -181,10 +192,11 @@ wait_node_ready() {
 
 # 节点数据目录含 Reality 私钥(reality_state.json), 收紧到 root-only
 secure_node_secrets() {
-  local node_dir="$1"
+  local node_dir="$1" f
   chmod 700 "$node_dir/data" 2>/dev/null || true
-  chmod 600 "$node_dir/data/reality_state.json" 2>/dev/null || true
-  chmod 600 "$node_dir/data/reality_config_info.txt" 2>/dev/null || true
+  for f in $(node_secret_files); do
+    [ -f "$node_dir/data/$f" ] && chmod 600 "$node_dir/data/$f" 2>/dev/null || true
+  done
 }
 
 # 镜像在 HIDE_SENSITIVE_INFO=true 时会把 info 文件里的 uuid/密钥打码,
@@ -196,27 +208,26 @@ node_state_field() {
   sed -n "s/.*\"${key}\":\"\([^\"]*\)\".*/\1/p" "$state" | head -1
 }
 
+# 从 info 文件取字段, 若含 * 打码或为空则回退到 reality_state.json
+node_unmasked_field() {
+  local info_file="$1" prefix="$2" state_key="$3" val
+  val="$(sed -n "s/^${prefix}//p" "$info_file" | head -1)"
+  case "$val" in *'*'*) val="" ;; esac
+  [ -n "$val" ] || val="$(node_state_field "$info_file" "$state_key")"
+  echo "$val"
+}
+
 node_field() {
   local info_file="$1" field="$2"
   case "$field" in
-    uuid)
-      local v
-      v="$(sed -n 's/^UUID: //p' "$info_file" | head -1)"
-      case "$v" in *'*'*) v="" ;; esac
-      [ -n "$v" ] || v="$(node_state_field "$info_file" uuid)"
-      echo "$v" ;;
-    dest)      sed -n 's/^DEST: //p' "$info_file" | head -1 ;;
-    port)      sed -n 's/^PORT: //p' "$info_file" | head -1 ;;
+    uuid)        node_unmasked_field "$info_file" 'UUID: ' uuid ;;
+    dest)        sed -n 's/^DEST: //p' "$info_file" | head -1 ;;
+    port)        sed -n 's/^PORT: //p' "$info_file" | head -1 ;;
     servernames) sed -n 's/^SERVERNAMES: //p' "$info_file" | head -1 | sed 's/ (.*$//' ;;
-    pub)
-      local pk
-      pk="$(sed -n 's/^PUBLICKEY\/PASSWORD: //p' "$info_file" | head -1)"
-      case "$pk" in *'*'*) pk="" ;; esac
-      [ -n "$pk" ] || pk="$(node_state_field "$info_file" public_key)"
-      echo "$pk" ;;
-    net)       sed -n 's/^NETWORK: //p' "$info_file" | head -1 ;;
-    shortid)   sed -n 's/^SHORTID: //p' "$info_file" | head -1 | awk '{print $1}' ;;
-    xhttp_path) sed -n 's/^XHTTP_PATH: //p' "$info_file" | head -1 ;;
+    pub)         node_unmasked_field "$info_file" 'PUBLICKEY\/PASSWORD: ' public_key ;;
+    net)         sed -n 's/^NETWORK: //p' "$info_file" | head -1 ;;
+    shortid)     sed -n 's/^SHORTID: //p' "$info_file" | head -1 | awk '{print $1}' ;;
+    xhttp_path)  sed -n 's/^XHTTP_PATH: //p' "$info_file" | head -1 ;;
     *) echo "" ;;
   esac
 }
@@ -248,22 +259,25 @@ build_vless_link() {
 }
 
 update_subscription() {
-  local link ip
+  local link ip port container network data_dir domain info_file raw_link wrote_raw
   : > "$SUB_FILE"
   while IFS='|' read -r port container network data_dir domain; do
     [ -n "$port" ] || continue
     [ -n "$container" ] || continue
-    local info_file="$data_dir/data/reality_config_info.txt"
+    info_file="$data_dir/data/reality_config_info.txt"
     [ -f "$info_file" ] || continue
+    wrote_raw=0
     if grep -q "vless://" "$info_file"; then
       # HIDE_SENSITIVE_INFO 下若链接被打码(含 *), 丢弃并回退到自行拼装
       while IFS= read -r raw_link; do
+        [ -n "$raw_link" ] || continue
         case "$raw_link" in
           *'*'*) continue ;;
-          *) printf '%s\n' "$raw_link" >> "$SUB_FILE" ;;
+          *) printf '%s\n' "$raw_link" >> "$SUB_FILE"; wrote_raw=1 ;;
         esac
       done <<< "$(grep -o 'vless://[^#]*' "$info_file" | sort -u)"
-    else
+    fi
+    if [ "$wrote_raw" = 0 ]; then
       ip="$(curl -4 -sSL --connect-timeout 5 --retry 1 ip.sb 2>/dev/null || hostname -I 2>/dev/null | awk '{print $1}')"
       [ -z "$ip" ] && ip="YOUR_SERVER_IP"
       link="$(build_vless_link "$data_dir" "$ip")" && echo "$link" >> "$SUB_FILE"
